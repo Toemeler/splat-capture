@@ -52,9 +52,19 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var frames: [[String: Any]] = []
     private var header: [String: Any] = [:]
     private var lockedShutter: Double = 0, lockedISO: Float = 0
-    private var focusObserver: NSKeyValueObservation?
-    private var autoFocusDisabled = false
     private var pointsBytes = 0   // only touched on writeQueue
+    private var pendingWrites = 0 // photos still being encoded (memory back-pressure)
+    private let maxPendingWrites = 2
+
+    // Smart focus: a 3D point in the world the camera keeps focused on while you walk around it.
+    private var focusTarget: SIMD3<Float>?
+    private var focusDistanceAtLastAF: Float = 0
+    private var lastFocusUpdate: TimeInterval = 0
+    private var viewSize: CGSize = .zero
+    private var userPickedTarget = false
+    /// On-screen position of the focus target (for the reticle), nil when off screen.
+    @Published var focusScreenPoint: CGPoint?
+    @Published var focusing = false
 
     init(directory: URL) {
         dir = directory
@@ -81,7 +91,7 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
             status = "ARKit world tracking not supported"; warning = true; return
         }
         config.worldAlignment = .gravity
-        config.isAutoFocusEnabled = true
+        config.isAutoFocusEnabled = false // we drive focus ourselves (smart 3D focus)
         config.environmentTexturing = .none
         config.planeDetection = []
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
