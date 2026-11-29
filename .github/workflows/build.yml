@@ -2,7 +2,11 @@ name: Build IPA
 on:
   push:
     branches: [main]
+    paths: ['SplatCapture/**', 'project.yml', '.github/workflows/**']
   workflow_dispatch:
+concurrency:
+  group: build
+  cancel-in-progress: true
 permissions:
   contents: write
 jobs:
@@ -11,12 +15,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Generate Xcode project
-        run: brew install xcodegen && xcodegen generate
-      - name: Build (unsigned)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: brew install xcodegen && xcodegen generate --quiet
+      - uses: actions/cache@v4
+        with:
+          path: build
+          key: dd-${{ hashFiles('project.yml') }}-${{ github.sha }}
+          restore-keys: dd-${{ hashFiles('project.yml') }}-
+      - name: Build (unsigned, arm64 only)
         run: |
-          xcodebuild -project SplatCapture.xcodeproj -scheme SplatCapture \
+          xcodebuild -quiet -project SplatCapture.xcodeproj -scheme SplatCapture \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+            -derivedDataPath build -skipPackagePluginValidation \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES DEBUG_INFORMATION_FORMAT=dwarf \
+            COMPILER_INDEX_STORE_ENABLE=NO SWIFT_COMPILATION_MODE=wholemodule \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
       - name: Package IPA
         run: |
           mkdir -p Payload
