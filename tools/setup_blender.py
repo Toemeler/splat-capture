@@ -15,6 +15,8 @@ from mathutils import Matrix, Vector
 
 argv = sys.argv[sys.argv.index("--") + 1:]
 ply, transforms, out = argv[0], argv[1], argv[2]
+# Optional: align.json with a COLMAP->ARKit similarity (splat trained on COLMAP poses).
+align = np.array(json.load(open(argv[3]))["colmap_to_arkit"]) if len(argv) > 3 else None
 
 bpy.ops.wm.read_factory_settings(use_empty=False)
 for o in list(bpy.data.objects): bpy.data.objects.remove(o)
@@ -40,8 +42,13 @@ cam_height = float(np.median(pos[:, 2] - center[2]))
 print("orbit centre", center, "radius", radius)
 
 # ---------- import splat ----------
-bpy.ops.wm.ply_import(filepath=ply, forward_axis='NEGATIVE_Z', up_axis='Y')
+if align is None:
+    bpy.ops.wm.ply_import(filepath=ply, forward_axis='NEGATIVE_Z', up_axis='Y')
+else:
+    bpy.ops.wm.ply_import(filepath=ply, forward_axis='Y', up_axis='Z')  # raw COLMAP coordinates
 splat = bpy.context.selected_objects[0]
+if align is not None:
+    splat.matrix_world = Matrix((ARKIT_TO_BL @ align).tolist())
 splat.name = "Splat"
 print("imported", splat.type, getattr(splat.data, "type", None), len(splat.data.points) if hasattr(splat.data, "points") else "")
 
@@ -81,6 +88,12 @@ pivot.rotation_euler = (0, 0, math.radians(360)); pivot.keyframe_insert("rotatio
 
 # ---------- render settings ----------
 scene.render.engine = 'BLENDER_EEVEE'
+# Splats are semi-transparent: EEVEE resolves them stochastically, so it needs many samples
+# or the image is grainy. 256 for final renders, 128 in the viewport (it keeps refining while still).
+scene.eevee.taa_render_samples = 256
+scene.eevee.taa_samples = 128
+scene.eevee.use_taa_reprojection = True
+scene.render.filter_size = 1.0
 scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
 scene.render.fps = 30
 scene.view_settings.view_transform = 'Standard'

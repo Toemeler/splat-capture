@@ -19,8 +19,8 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     // MARK: Tuning
     private let minTranslation: Float = 0.06      // metres between photos
     private let minRotationDeg: Float = 7         // or degrees of rotation
-    private let maxAngularSpeed: Float = 0.9      // rad/s – blur guard
-    private let maxLinearSpeed: Float = 0.8       // m/s – blur guard
+    private let maxAngularSpeed: Float = 0.35     // rad/s – blur guard
+    private let maxLinearSpeed: Float = 0.25      // m/s – blur guard
     private let maxShutter = CMTime(value: 1, timescale: 250)
     private let jpegQuality: CGFloat = 0.97
     private let depthStride = 4                   // LiDAR pixels → point cloud sampling
@@ -55,6 +55,8 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var pointsBytes = 0   // only touched on writeQueue
     private var pendingWrites = 0 // photos still being encoded (memory back-pressure)
     private let maxPendingWrites = 2
+    /// Sharpness of recent accepted frames (preview resolution) – a new photo must reach 75 % of their median.
+    private var recentSharpness: [Double] = []
 
     // Smart focus: a 3D point in the world the camera keeps focused on while you walk around it.
     private var focusTarget: SIMD3<Float>?
@@ -323,6 +325,17 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     private func capture(trigger: ARFrame) {
+        // Live blur check on the preview frame before spending a full-res capture on it.
+        let sharp = Self.sharpness(trigger.capturedImage)
+        if recentSharpness.count >= 5 {
+            let med = recentSharpness.sorted()[recentSharpness.count / 2]
+            if sharp < med * 0.75 {
+                setStatus("Hold steady…", warn: true)
+                return
+            }
+        }
+        recentSharpness.append(sharp)
+        if recentSharpness.count > 25 { recentSharpness.removeFirst() }
         captureInFlight = true
         lastCapturePose = trigger.camera.transform
         // Grab what we need from the 60 Hz frame now (depth, features); don't retain the ARFrame.
