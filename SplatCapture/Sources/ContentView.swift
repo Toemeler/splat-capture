@@ -100,7 +100,6 @@ struct CaptureView: View {
     let capture: CaptureInfo
     @StateObject private var engine: CaptureEngine
     @Environment(\.dismiss) private var dismiss
-    @State private var focusMark: CGPoint?
 
     init(capture: CaptureInfo) {
         self.capture = capture
@@ -110,14 +109,15 @@ struct CaptureView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                Color.clear.onAppear { engine.setViewSize(geo.size) }
                 ARPreview(session: engine.session).ignoresSafeArea()
                     .gesture(SpatialTapGesture().onEnded { e in
                         engine.focus(at: e.location, in: geo.size)
-                        focusMark = e.location
                     })
 
-                if let p = focusMark {
-                    FocusReticle(locked: engine.focusLocked).position(p).allowsHitTesting(false)
+                if let p = engine.focusScreenPoint {
+                    FocusReticle(locked: engine.focusLocked, focusing: engine.focusing)
+                        .position(p).allowsHitTesting(false)
                 }
 
                 VStack {
@@ -146,7 +146,7 @@ struct CaptureView: View {
                     .padding(.horizontal).padding(.top, 8)
 
                     Spacer()
-                    Text("Tap the object to focus").font(.footnote).padding(6)
+                    Text(engine.focusLocked ? "Focus follows the object · tap to change" : "Tap the object to focus").font(.footnote).padding(6)
                         .background(.black.opacity(0.4)).cornerRadius(8)
                     Button(action: { engine.isCapturing ? engine.pause() : engine.record() }) {
                         ZStack {
@@ -173,10 +173,13 @@ struct CaptureView: View {
 
 struct FocusReticle: View {
     let locked: Bool
+    let focusing: Bool
     var body: some View {
+        let c: Color = focusing ? .white : (locked ? .yellow : .white.opacity(0.6))
         RoundedRectangle(cornerRadius: 4)
-            .stroke(locked ? Color.yellow : Color.white, lineWidth: 2)
-            .frame(width: 80, height: 80)
-            .overlay(Text(locked ? "AF-L" : "AF").font(.caption2.bold()).foregroundColor(.yellow).offset(y: -50))
+            .stroke(c, lineWidth: 2)
+            .frame(width: focusing ? 90 : 70, height: focusing ? 90 : 70)
+            .overlay(Circle().fill(c).frame(width: 6, height: 6))
+            .overlay(Text(focusing ? "AF…" : (locked ? "AF-L" : "AF")).font(.caption2.bold()).foregroundColor(c).offset(y: -52))
     }
 }

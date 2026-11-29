@@ -60,6 +60,7 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     private var focusTarget: SIMD3<Float>?
     private var focusDistanceAtLastAF: Float = 0
     private var lastFocusUpdate: TimeInterval = 0
+    private var lastAutoPick: TimeInterval = 0
     private var viewSize: CGSize = .zero
     private var userPickedTarget = false
     /// On-screen position of the focus target (for the reticle), nil when off screen.
@@ -112,33 +113,123 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
         if !frames.isEmpty { status = "Continuing – \(frames.count) photos so far (new poses start fresh)" }
     }
 
-    // MARK: Focus (tap anywhere, any time – also while recording)
-    func focus(at point: CGPoint, in viewSize: CGSize) {
-        guard #available(iOS 16.0, *),
-              let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera,
-              let frame = session.currentFrame else { return }
-        // Screen point → normalized sensor image point (handles aspect-fill crop + rotation).
-        let viewNorm = CGPoint(x: point.x / viewSize.width, y: point.y / viewSize.height)
-        let toImage = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
-        let p = viewNorm.applying(toImage)
-        let poi = CGPoint(x: min(max(p.x, 0), 1), y: min(max(p.y, 0), 1))
+    // MARK: Smart focus
+    // Tap = pick the object. We find its 3D position (LiDAR depth -> raycast -> feature points),
+    // then every frame project it back into the image, keep the focus point on it, and refocus
+    // only when your distance to it changes. Photos are never taken while the lens is moving.
+    // Without a tap, the object in the centre of the screen is picked automatically.
 
-        // Stop ARKit's continuous AF so our focus stays where the user put it.
-        if !autoFocusDisabled {
-            autoFocusDisabled = true
-            config.isAutoFocusEnabled = false
-            session.run(config) // no reset options: tracking continues
+    func setViewSize(_ size: CGSize) { viewSize = size }
+
+    func focus(at point: CGPoint, in size: CGSize) {
+        viewSize = size
+        guard let frame = session.currentFrame, size.width > 0, size.height > 0 else { return }
+        let viewNorm = CGPoint(x: point.x / size.width, y: point.y / size.height)
+        let p = viewNorm.applying(frame.displayTransform(for: .portrait, viewportSize: size).inverted())
+        let img = CGPoint(x: min(max(p.x, 0), 1), y: min(max(p.y, 0), 1))
+        userPickedTarget = true
+        focusTarget = locate3D(frame, img)
+        focusDistanceAtLastAF = 0
+        updateFocus(frame, force: true)
+    }
+
+    /// 3D world point behind a normalized image point.
+    private func locate3D(_ frame: ARFrame, _ img: CGPoint) -> SIMD3<Float> {
+        let K = frame.camera.intrinsics, T = frame.camera.transform
+        let res = frame.camera.imageResolution
+        let px = Float(img.x) * Float(res.width), py = Float(img.y) * Float(res.height)
+        func unproject(_ d: Float) -> SIMD3<Float> {
+            let c = SIMD4<Float>((px - K[2][0]) / K[0][0] * d, -(py - K[2][1]) / K[1][1] * d, -d, 1)
+            let w = T * c
+            return SIMD3(w.x, w.y, w.z)
         }
-        do {
-            try device.lockForConfiguration()
-            if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = poi }
-            if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus } // focus once, then hold
-            device.unlockForConfiguration()
-            focusLocked = false
-            focusObserver = device.observe(\.isAdjustingFocus, options: [.new]) { [weak self] dev, _ in
-                DispatchQueue.main.async { if !dev.isAdjustingFocus { self?.focusLocked = true } }
+        // 1) LiDAR: median depth in a small window around the point.
+        if let dm = frame.sceneDepth?.depthMap {
+            CVPixelBufferLockBaseAddress(dm, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(dm, .readOnly) }
+            let w = CVPixelBufferGetWidth(dm), h = CVPixelBufferGetHeight(dm), row = CVPixelBufferGetBytesPerRow(dm)
+            if let base = CVPixelBufferGetBaseAddress(dm), w > 0, h > 0 {
+                let cx = min(max(Int(img.x * CGFloat(w)), 0), w - 1), cy = min(max(Int(img.y * CGFloat(h)), 0), h - 1)
+                var vals: [Float] = []
+                for y in max(0, cy - 3)...min(h - 1, cy + 3) {
+                    let r = base.advanced(by: y * row).assumingMemoryBound(to: Float32.self)
+                    for x in max(0, cx - 3)...min(w - 1, cx + 3) where r[x].isFinite && r[x] > 0.05 {
+                        vals.append(r[x])
+                    }
+                }
+                if !vals.isEmpty { return unproject(vals.sorted()[vals.count / 2]) }
             }
-        } catch { print("focus failed: \(error)") }
+        }
+        // 2) Raycast against estimated geometry.
+        let q = frame.raycastQuery(from: img, allowing: .estimatedPlane, alignment: .any)
+        if let hit = session.raycast(q).first {
+            let c = hit.worldTransform.columns.3
+            return SIMD3(c.x, c.y, c.z)
+        }
+        // 3) Nearest ARKit feature point.
+        if let raw = frame.rawFeaturePoints {
+            var bestD: Float = 0.06
+            var best: SIMD3<Float>?
+            for wp in raw.points {
+                guard let ip = project(wp, frame) else { continue }
+                let dd = hypot(Float(ip.x - img.x), Float(ip.y - img.y))
+                if dd < bestD { bestD = dd; best = wp }
+            }
+            if let best { return best }
+        }
+        // 4) Fallback: 60 cm in front.
+        return unproject(0.6)
+    }
+
+    /// World point -> normalized image point (nil when behind the camera).
+    private func project(_ wp: SIMD3<Float>, _ frame: ARFrame) -> CGPoint? {
+        let c = frame.camera.transform.inverse * SIMD4<Float>(wp, 1)
+        guard c.z < -0.02 else { return nil }
+        let K = frame.camera.intrinsics, res = frame.camera.imageResolution
+        let u = (K[0][0] * (c.x / -c.z) + K[2][0]) / Float(res.width)
+        let v = (K[1][1] * (-c.y / -c.z) + K[2][1]) / Float(res.height)
+        guard u.isFinite, v.isFinite else { return nil }
+        return CGPoint(x: CGFloat(u), y: CGFloat(v))
+    }
+
+    private func updateFocus(_ frame: ARFrame, force: Bool = false) {
+        guard #available(iOS 16.0, *),
+              let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+        let adjusting = device.isAdjustingFocus
+        if focusing != adjusting { focusing = adjusting }
+        let locked = !adjusting && focusTarget != nil
+        if focusLocked != locked { focusLocked = locked }
+
+        guard force || frame.timestamp - lastFocusUpdate > 0.1 else { return }
+
+        // Auto-pick the centre object until the user taps (only while not recording).
+        if !userPickedTarget, !isCapturing, case .normal = frame.camera.trackingState,
+           focusTarget == nil || frame.timestamp - lastAutoPick > 0.8 {
+            lastAutoPick = frame.timestamp
+            focusTarget = locate3D(frame, CGPoint(x: 0.5, y: 0.5))
+        }
+        lastFocusUpdate = frame.timestamp
+        guard let target = focusTarget else { return }
+
+        guard let img = project(target, frame), img.x > 0.02, img.x < 0.98, img.y > 0.02, img.y < 0.98 else {
+            if focusScreenPoint != nil { focusScreenPoint = nil }
+            return
+        }
+        if viewSize.width > 0 {
+            let v = img.applying(frame.displayTransform(for: .portrait, viewportSize: viewSize))
+            focusScreenPoint = CGPoint(x: v.x * viewSize.width, y: v.y * viewSize.height)
+        }
+        let t = frame.camera.transform.columns.3
+        let dist = simd_distance(SIMD3(t.x, t.y, t.z), target)
+        let needAF = focusDistanceAtLastAF <= 0 || abs(dist - focusDistanceAtLastAF) / focusDistanceAtLastAF > 0.07
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = img }
+        if needAF, !adjusting, device.isFocusModeSupported(.autoFocus) {
+            device.focusMode = .autoFocus   // one focus pass on the target, then the lens holds
+            focusDistanceAtLastAF = dist
+            focusing = true
+        }
     }
 
     // MARK: Record / pause / finish
@@ -199,6 +290,7 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
         let pose = frame.camera.transform
         let t = frame.timestamp
         defer { prevPose = pose; prevTime = t }
+        updateFocus(frame)
         guard isCapturing else { return }
 
         switch frame.camera.trackingState {
@@ -209,7 +301,7 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
         case .normal: break
         }
 
-        if let p = prevPose, t > prevTime {
+        if let p = prevPose, t - prevTime > 0.001 {
             let dt = Float(t - prevTime)
             lastSpeed = (simd_distance(position(p), position(pose)) / dt, angle(p, pose) / dt)
             if lastSpeed.ang > maxAngularSpeed || lastSpeed.lin > maxLinearSpeed {
@@ -218,6 +310,8 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
             }
         }
         guard !captureInFlight else { return }
+        if focusing { setStatus("Focusing…", warn: false); return }
+        if pendingWrites >= maxPendingWrites { setStatus("Saving…", warn: false); return }
         if let last = lastCapturePose {
             let moved = simd_distance(position(last), position(pose))
             let turned = angle(last, pose) * 180 / .pi
@@ -292,14 +386,16 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
         let entryIndex = frames.count
         frames.append(entry)
 
+        pendingWrites += 1
         writeQueue.async { [self] in
+            defer { DispatchQueue.main.async { self.pendingWrites -= 1 } }
             let url = dir.appendingPathComponent("images/\(base).jpg")
             let img = CIImage(cvPixelBuffer: still.buffer)
             let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
             let opts = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): jpegQuality]
             if let data = ciContext.jpegRepresentation(of: img, colorSpace: cs, options: opts) { try? data.write(to: url) }
             let sharp = Self.sharpness(still.buffer)
-            DispatchQueue.main.async { if entryIndex < self.frames.count { self.frames[entryIndex]["sharpness"] = sharp } }
+            DispatchQueue.main.async { if entryIndex < self.frames.count { self.frames[entryIndex]["sharpness"] = sharp.isFinite ? sharp : 0 } }
 
             if let d = aux.depth {
                 Self.writePNG16(d.values, w: d.w, h: d.h, to: dir.appendingPathComponent("depth/\(base).png"))
@@ -336,7 +432,7 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     private func writeOutputs() {
         var json = header
         json["frames"] = frames
-        let snapshot = json
+        let snapshot = Self.sanitize(json) as? [String: Any] ?? [:]
         let dir = self.dir
         var meta = (try? JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("capture.json")))) as? [String: Any] ?? [:]
         meta["device_model"] = Self.modelIdentifier()
@@ -347,6 +443,7 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
         meta["photo_count"] = frames.count
         meta["trigger"] = ["min_translation_m": minTranslation, "min_rotation_deg": minRotationDeg,
                            "max_angular_speed": maxAngularSpeed, "max_linear_speed": maxLinearSpeed]
+        meta = Self.sanitize(meta) as? [String: Any] ?? meta
         writeQueue.async { [pointsBytes] in
             if let d = try? JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted, .sortedKeys]) {
                 try? d.write(to: dir.appendingPathComponent("transforms.json"))
@@ -369,10 +466,22 @@ final class CaptureEngine: NSObject, ObservableObject, ARSessionDelegate {
     private func position(_ m: simd_float4x4) -> SIMD3<Float> { SIMD3(m.columns.3.x, m.columns.3.y, m.columns.3.z) }
     private func angle(_ a: simd_float4x4, _ b: simd_float4x4) -> Float {
         let d = abs(simd_dot(simd_quatf(a).vector, simd_quatf(b).vector))
-        return 2 * acos(min(1, d))
+        let a = 2 * acos(min(1, max(0, d)))
+        return a.isFinite ? a : 0
     }
     private func rows(_ m: simd_float4x4) -> [[Float]] {
         (0..<4).map { r in [m.columns.0[r], m.columns.1[r], m.columns.2[r], m.columns.3[r]] }
+    }
+
+    /// JSONSerialization throws an ObjC exception (= crash) on NaN/Infinity. Replace them with 0.
+    static func sanitize(_ v: Any) -> Any {
+        switch v {
+        case let d as [String: Any]: return d.mapValues { sanitize($0) }
+        case let a as [Any]: return a.map { sanitize($0) }
+        case let f as Float: return f.isFinite ? f : Float(0)
+        case let f as Double: return f.isFinite ? f : Double(0)
+        default: return v
+        }
     }
 
     static func modelIdentifier() -> String {
