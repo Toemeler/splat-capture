@@ -1,0 +1,27 @@
+name: SplatCapture
+options:
+  bundleIdPrefix: com.splatcapture
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  SplatCapture:
+    type: application
+    platform: iOS
+    sources: [SplatCapture/Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.splatcapture.app
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        INFOPLIST_KEY_NSCameraUsageDescription: "The camera captures photos for your Gaussian splat."
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+        INFOPLIST_KEY_UIRequiredDeviceCapabilities: arkit
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UIStatusBarHidden: YES
