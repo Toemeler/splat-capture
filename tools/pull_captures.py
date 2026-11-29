@@ -28,7 +28,14 @@ async def main(device, out, pull_all):
             sys.exit("SplatCapture is not installed on " + device)
         async with ipad_files.storage(lockdown, bundle) as afc:
             caps = sorted(n for n in await afc.listdir("/Documents") if n.startswith("capture_"))
-            todo = [c for c in caps if not (out / c / "transforms.json").exists()]
+            async def changed(c):  # new on the phone, or more photos than the local copy
+                try:
+                    remote_n = len([n for n in await afc.listdir(f"/Documents/{c}/images") if n.endswith(".jpg")])
+                except Exception:
+                    return False
+                local = out / c / "images"
+                return remote_n > (len(list(local.glob("*.jpg"))) if local.exists() else 0)
+            todo = [c for c in caps if await changed(c)]
             if not pull_all:
                 todo = todo[-1:]
             if not todo:

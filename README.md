@@ -7,6 +7,10 @@ iPhone app that automatically shoots photos for Gaussian splatting while you wal
 - **Auto trigger** every 6 cm of movement or 7° of rotation; frames are skipped while moving too fast (blur guard)
 - **Poses included**: `transforms.json` (Nerfstudio format, ARKit poses + intrinsics) next to `images/`
 
+- **Library menu**: create, continue, rename and delete multiple captures
+- **Tap to focus** any time (also while recording). Focus locks after the tap (AF-L), so intrinsics stay constant
+- **All the data**: LiDAR depth and confidence per photo (16-bit PNG, mm), a coloured `sparse_pc.ply` start cloud (`ply_file_path` in transforms.json), and per-frame exposure, ISO, lens position, sharpness score, speed and timestamp
+
 ## Install
 Download `SplatCapture.ipa` from Releases, sideload with SideStore / AltStore / Sideloadly (unsigned).
 
